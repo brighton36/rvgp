@@ -31,6 +31,11 @@ module RVGP
             # But the new reconciler syntax doesn't feature that (yet?) not sure what we want here
             from = reconciler.respond_to?(:from) ? reconciler.from : reconciler.class.defaults[:from]
 
+            # Ensure that we don't run balance checks unrelated to the year of this task
+            # TODO: I'm not sure this is the way to do this, probably we should instead reference a
+            # self.year...
+            next if /^(\d{4})-/.match(reconciler.taskname) && Date.strptime(d.to_s).year != Regexp.last_match(1).to_i
+
             balances_on_day = pta.balance format('^%s$', from),
                                           depth: 1,
                                           end: d.to_s,
