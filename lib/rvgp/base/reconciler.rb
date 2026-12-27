@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+# NOTE: This is the new implementation
+require_relative '../reconciliation'
 require_relative '../utilities'
 
 module RVGP
@@ -105,6 +107,17 @@ module RVGP
         from
       end
 
+      def postings
+        RVGP::Utilities::CsvObject.from_file(input_file, **input_options)
+                                  .map { |row| to_posting(row) }.compact.flatten
+      end
+
+      # Not sure if this one belongs in the rvgp base class...
+      def to_posting(row)
+        reconciler = self.class.reconcile_against(row) || {}
+        RVGP::Reconciliation.new(row, self.class.defaults, **reconciler).to_posting unless reconciler[:drop]
+      end
+
       # Builds the contents of this reconcilere's output file, and returns it. This is the finished
       # product of this class
       # @return [String] a PTA journal, composed of the input_file's transactions, after all rules are applied.
@@ -119,45 +132,201 @@ module RVGP
         RVGP::CachedPta.invalidate! output_file
       end
 
-      # Returns an array of all of the reconcilers found in the specified path.
-      # @param [String] directory_path The path containing your yml reconciler files
-      # @return [Array<RVGP::Base::Reconciler]
-      #   An array of parsed reconcilers.
-      def self.all(directory_path)
-        # NOTE: I'm not crazy about this method. Probably we should have
-        # implemented a single Reconciler class, with CSV/Journal drivers.
-        # Nonetheless, this code works for now. Maybe if we add another
-        # driver, we can renovate it, and add some kind of registry for drivers.
+      class << self
+        include RVGP::Utilities
 
-        base = format('%s/app/reconcilers', directory_path)
-        Dir.glob(['*.yml', '*.rb'], base:).map do |filename|
-          fullpath = [base, filename].join('/')
+        MATCH_USING_NAME = /^(?<type>match|drop)(?:_(?<using>.+)|)$/
 
-          # We could probably make this a registry, though, I'd like to support
-          # web addresses eventually. So, probably this design pattern would
-          # have to just be reconsidered entirely around that time.
-          if File.extname(filename).downcase == '.yml'
-            RVGP::Reconcilers::YamlReconciler
-          else # .rb
-            require fullpath
-            begin
-              klass_name = string_to_classname(File.basename(filename, '.rb'))
-              const_get klass_name
-            rescue NameError
-              raise StandardError, "Missing #{klass_name} class in #{fullpath}"
+        attr_accessor :reconciliations, :defaults
+
+        # Instantiates this reconciler once per input file matched by the
+        # :input_files option, as provided to {#options}. Subclasses that
+        # produce a single reconciler from one file (such as
+        # {RVGP::Reconcilers::YamlReconciler}) override this.
+        # @param [Hash] kwargs Additional arguments for {#initialize} (e.g. file:)
+        # @return [Array<RVGP::Base::Reconciler>] The instantiated reconcilers.
+        def all(**)
+          glob = options[:input_files] || '*.csv'
+          base = RVGP.app.config.project_path('feeds')
+          Dir.glob("**/#{glob}", base:).map do |filename|
+            new input_file: [base, filename].join('/'), **options.except(:input_files), **
+          end
+        end
+
+        # Returns an array of all of the reconcilers found in the specified path.
+        # @param [String] directory_path The path containing your yml reconciler files
+        # @return [Array<RVGP::Base::Reconciler]
+        #   An array of parsed reconcilers.
+        def all_in(directory_path)
+          # NOTE: I'm not crazy about this method. Probably we should have
+          # implemented a single Reconciler class, with CSV/Journal drivers.
+          # Nonetheless, this code works for now. Maybe if we add another
+          # driver, we can renovate it, and add some kind of registry for drivers.
+
+          base = format('%s/app/reconcilers', directory_path)
+          Dir.glob(['*.yml', '*.rb'], base:).map do |filename|
+            fullpath = [base, filename].join('/')
+
+            # We could probably make this a registry, though, I'd like to support
+            # web addresses eventually. So, probably this design pattern would
+            # have to just be reconsidered entirely around that time.
+            klass = if File.extname(filename).downcase == '.yml'
+              RVGP::Reconcilers::YamlReconciler
+            else # .rb
+              require fullpath
+              begin
+                klass_name = string_to_classname(File.basename(filename, '.rb'))
+                const_get klass_name
+              rescue NameError
+                raise StandardError, "Missing #{klass_name} class in #{fullpath}"
+              end
             end
-          end.all(file: fullpath)
-        end.flatten
-      end
 
-      def self.map_feeds(glob = '*.csv', &block)
-        base = RVGP.app.config.project_path('feeds')
-        Dir.glob("**/#{glob}", base:).map { |f| block.call([base, f].join('/')) }
-      end
+            klass.all(file: fullpath)
+          end.flatten
+        end
 
-      # @!visibility private
-      def self.string_to_classname(str)
-        str.split(/[^a-zA-Z0-9]/).map(&:capitalize).join.to_sym
+        def map_feeds(glob = '*.csv', &block)
+          base = RVGP.app.config.project_path('feeds')
+          Dir.glob("**/#{glob}", base:).map { |f| block.call([base, f].join('/')) }
+        end
+
+        # @!visibility private
+        def string_to_classname(str)
+          str.split(/[^a-zA-Z0-9]/).map(&:capitalize).join.to_sym
+        end
+
+        def options(**opts)
+          unless opts.empty?
+            @defaults = {
+              amount: :amount,
+              description: :description,
+              date: :date,
+              to: 'To:Unknown',
+              from: 'From:Unknown'
+            }.merge opts.delete(:defaults) || {}
+
+            @options = opts
+          end
+          @options
+        end
+
+        # TODO: I Think we may want this in an above Reconciler#find...tbd
+        def reconcile_against(row)
+          return unless @reconciliations
+
+          captures = {}
+          reconciliation = @reconciliations.lazy.map do |reconciliation|
+            if reconciliation.key? :using
+              using_module = reconciliation[:using].new(row,
+                                                        defaults: @defaults,
+                                                        **reconciliation[:using_options])
+              # Kinda goofy, but it works
+              using_module = nil unless using_module.matches?
+            end
+
+            is_matching = reconciliation[:matchers].map do |attr, filter|
+              value = if using_module&.values&.key?(attr)
+                        using_module.values[attr]
+                      else
+                        row(row, attr, @defaults)
+                      end
+
+              case filter
+              when String, Date, RVGP::Journal::Commodity
+                filter.to_s == value.to_s
+              when Regexp
+                captures[attr] = filter.match(value.to_s)
+              when Array
+                # TODO: Probably we should support regexs here as well as include?
+                filter.include?(value)
+              when Proc
+                # TODO
+              else
+                raise "Unimplemented filter on #{attr}: #{filter.inspect}"
+              end
+            end.all?
+
+            next unless is_matching
+
+            reconciliation.merge(
+              if using_module.respond_to?(:to_action)
+                { action: using_module.to_action(&reconciliation[:action]) }
+              else
+                {}
+              end
+            )
+          end.find(&:itself)
+
+          # TODO: Move this and captures into the above map
+          reconciliation&.tap do |r|
+            r.merge!(captures:)
+            %i[using using_options matchers].each { |attr| r.delete attr }
+          end
+        end
+
+        private
+
+        # TODO Dry this up with RVGP::Reconciliation::Shorthand::Base
+        def row(row, attr, defaults = {})
+          send_attr = defaults[attr] || attr
+          row.send(send_attr) if row.respond_to? send_attr
+        end
+
+        def to(prepend = nil, append: nil, &)
+          @state_stack ||= {}
+          @state_stack[:to] ||= []
+          @state_stack[:to].push({ prepend:, append: }.compact)
+          instance_eval(&)
+          @state_stack[:to].pop
+        end
+
+        def tag(**tags, &)
+          @state_stack ||= {}
+          @state_stack[:tags] ||= []
+          @state_stack[:tags].push(tags)
+          instance_eval(&)
+          @state_stack[:tags].pop
+        end
+
+        alias tags tag
+
+        def method_missing(sym, *, **opts, &block)
+          return super unless MATCH_USING_NAME.match sym
+
+          # TODO : Consider making the first argument default to description, and then changing up our
+          # reconcilers to match...
+
+          using_name = Regexp.last_match.named_captures['using']
+          type = Regexp.last_match.named_captures['type']
+
+          # NOTE: This Marshal is very inefficient...
+          state_stack = @state_stack&.reject { |_, v| v.empty? }
+          reconciliation = { matchers: opts }
+          if type == 'match'
+            reconciliation.merge!({ action: block,
+                                    state_stack: state_stack&.empty? ? nil : Marshal.load(Marshal.dump(state_stack)) })
+
+            if using_name
+              using = const_get(['RVGP::Reconciliation::Shorthand::', camel_case(using_name)].join)
+              reconciliation[:using_options] = if using.respond_to? :accept_options
+                                                using.accept_options.to_h do |name|
+                                                  [name, reconciliation[:matchers].delete(name)]
+                                                end.compact
+                                              end
+              reconciliation[:using] = using
+            end
+          elsif type == 'drop'
+            reconciliation[:drop] = true
+          end
+
+          @reconciliations ||= []
+          @reconciliations.push(reconciliation)
+        end
+
+        def respond_to_missing?(sym, include_priv)
+          MATCH_USING_NAME.match(sym) ? true : super
+        end
       end
     end
   end

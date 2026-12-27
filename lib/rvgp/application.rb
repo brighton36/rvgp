@@ -57,7 +57,7 @@ module RVGP
 
     # @return [Array] An array, containing all the reconciler objects, defined in the project
     def reconcilers
-      @reconcilers ||= RVGP::Base::Reconciler.all project_path
+      @reconcilers ||= RVGP::Base::Reconciler.all_in project_path
     end
 
     # This method will insert all the project tasks, into a Rake object.
