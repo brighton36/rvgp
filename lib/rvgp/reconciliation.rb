@@ -4,6 +4,22 @@ module RVGP
   class Reconciliation
     attr_reader :row, :defaults, :captures
 
+    # Reads a reconciler attribute from a CSV row, resolving the reconciler's defaults
+    # first. A Symbol default names the column to read instead of the attribute
+    # (e.g. `date: :posted_on`); any other default is a literal value that lives on the
+    # rule (e.g. `to: 'Assets:Checking'`), not on the row, so there is nothing to read.
+    # Returns nil when the row does not define the column.
+    # @param row [#respond_to?, #send] the row to read from (usually a CsvObject)
+    # @param attr [Symbol] the attribute being matched (e.g. :date)
+    # @param defaults [Hash] a reconciler's defaults, as set by Reconciler.options
+    # @return [Object, nil] the column's value on the row
+    def self.row_attribute(row, attr, defaults = {})
+      column = defaults[attr] || attr
+      return unless column.is_a?(Symbol)
+
+      row.send(column) if row.respond_to? column
+    end
+
     def initialize(row, defaults, captures: nil, action: nil, state_stack: nil)
       @row = row
       @defaults = defaults
@@ -31,16 +47,14 @@ module RVGP
 
     def transfers(*args)
       setter_getter(:transfers, args) || begin
-        to_prepend = @state_stack[:to]&.map { |state| state[:prepend] }
-        to_append = @state_stack[:to]&.map { |state| state[:append] }
+        to_states = @state_stack[:to] || []
 
-        # TODO: I think we can refactor this a little better into a single compact
-        full_to = if (to_prepend.nil? || to_prepend.empty?) &&
-                    (to_append.nil? || to_append.empty?)
-                    to
-                  else
-                    [to_prepend, @to, to_append].flatten.compact.join
-                  end
+        # With no enclosing `to` blocks, the target is whatever `to` resolved (including its
+        # default). Inside them, the stack supplies the prefix/suffix around the rule's own
+        # target, which is the raw @to — not `to`, which would splice the default in.
+        full_to = [to_states.map { |state| state[:prepend] },
+                   to_states.empty? ? to : @to,
+                   to_states.map { |state| state[:append] }].flatten.compact.join
         options = { commodity: amount }
 
         full_tags = @state_stack[:tags]&.reduce(:+) || {}
@@ -93,9 +107,8 @@ module RVGP
         !values.nil?
       end
 
-      # TODO Dry this up with ReconcilerHelpers#row
       def row(attr)
-        @defaults.key?(attr) ? @row.send(@defaults[attr]) : @row.send(attr)
+        Reconciliation.row_attribute(@row, attr, @defaults)
       end
     end
   end

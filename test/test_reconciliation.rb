@@ -66,6 +66,10 @@ class TestChecking < RVGP::Base::Reconciler
         tag store: 'corner'
         to 'Corner'
       end
+
+      # Sets no `to` of its own, so the enclosing block's prefix is the whole target:
+      # the defaults[:to] is not spliced in (see Reconciliation#transfers).
+      match(description: /NESTED NO TARGET/) { comments ['inherits enclosing to'] }
     end
 
     to 'Utilities:' do
@@ -96,6 +100,26 @@ class TestChecking < RVGP::Base::Reconciler
   tag intention: 'Test' do
     match(description: /DENTIST/) { to 'Personal:Health' }
   end
+
+  # Array filters accept Regexps (and Procs) alongside plain values
+  match(kind: ['FEE', /^ARR/]) { to 'Expenses:ArrayRegex' }
+
+  # The regex matches this row, but the sibling `kind` matcher rejects it.
+  # Its capture must not be visible to whichever rule does win.
+  match(description: /(?<leaker>[A-Z]+) LEAK/, kind: 'WRONG') { to 'Expenses:Leaker' }
+  match(kind: 'LEAKCHECK') do
+    comments ["leaker=#{captures[:description]&.named_captures&.fetch('leaker', nil)}"]
+    to 'Expenses:LeakCheck'
+  end
+
+  # A Proc filter is truthy on match; a MatchData it returns becomes the capture
+  match(description: ->(d) { /\APROC #(?<ticket>\d+)\z/.match(d.to_s) }) do
+    comments ["ticket #{captures[:description][:ticket]}"]
+    to 'Expenses:Proc'
+  end
+
+  # One array, three kinds of element: a plain value, a Regexp and a lambda
+  match(kind: ['MIXED', /^MIX_/, ->(v) { v.to_s == 'LAMBDA' }]) { to 'Expenses:MixedArray' }
 
   drop(description: /TRANSFER TO SAVINGS/)
 end
@@ -182,6 +206,35 @@ class TestReconciliation < Minitest::Test
     JOURNAL
   end
 
+  def test_row_attribute_resolves_defaults_before_reading_the_row
+    row = RVGP::Utilities::CsvObject.new({ 'posted_on' => '2026-03-07', 'description' => 'X',
+                                           'to' => 'Somewhere' })
+    defaults = { date: :posted_on, description: :description, to: 'Assets:Checking' }
+
+    # A Symbol default names the column to read, instead of the attribute itself
+    assert_equal '2026-03-07', RVGP::Reconciliation.row_attribute(row, :date, defaults)
+    # No redirecting default: the attribute names its own column
+    assert_equal 'X', RVGP::Reconciliation.row_attribute(row, :description, defaults)
+    # A literal String default lives on the rule, not on the row — even if the row
+    # happens to have a column by that name
+    assert_nil RVGP::Reconciliation.row_attribute(row, :to, defaults)
+    # A column the row does not define
+    assert_nil RVGP::Reconciliation.row_attribute(row, :missing, defaults)
+  end
+
+  def test_nested_to_block_without_a_rule_target_keeps_the_bare_prefix
+    assert_equal <<~JOURNAL, reconcile('2026-04-10,NESTED NO TARGET,-4.00,POS')
+      ;;; Test Checking --- Description -*- mode: ledger; -*-
+      ; vim: syntax=ledger
+
+      2026-04-10 NESTED NO TARGET
+        ; inherits enclosing to
+        Household:Groceries:    $ -4.00
+        Assets:Checking
+
+    JOURNAL
+  end
+
   def test_named_capture_reaches_the_to_setter
     assert_equal <<~JOURNAL, reconcile('2026-04-05,VTIAX Sell,-1000.00,TRADE')
       ;;; Test Checking --- Description -*- mode: ledger; -*-
@@ -236,7 +289,123 @@ class TestReconciliation < Minitest::Test
     JOURNAL
   end
 
+  def test_array_filter_accepts_regexps
+    assert_equal <<~JOURNAL, reconcile('2026-04-11,ARRAY ROW,-7.77,ARR2026')
+      ;;; Test Checking --- Description -*- mode: ledger; -*-
+      ; vim: syntax=ledger
+
+      2026-04-11 ARRAY ROW
+        Expenses:ArrayRegex    $ -7.77
+        Assets:Checking
+
+    JOURNAL
+  end
+
+  def test_proc_filter_matches_and_records_a_returned_match_data
+    assert_equal <<~JOURNAL, reconcile('2026-04-12,PROC #99,-2.22,POS')
+      ;;; Test Checking --- Description -*- mode: ledger; -*-
+      ; vim: syntax=ledger
+
+      2026-04-12 PROC #99
+        ; ticket 99
+        Expenses:Proc    $ -2.22
+        Assets:Checking
+
+    JOURNAL
+  end
+
+  def test_captures_from_a_rejected_rule_do_not_leak_into_the_winner
+    assert_equal <<~JOURNAL, reconcile('2026-04-13,SOMETHING LEAK,-5.55,LEAKCHECK')
+      ;;; Test Checking --- Description -*- mode: ledger; -*-
+      ; vim: syntax=ledger
+
+      2026-04-13 SOMETHING LEAK
+        ; leaker=
+        Expenses:LeakCheck    $ -5.55
+        Assets:Checking
+
+    JOURNAL
+  end
+
+  # An array filter can mix all three element kinds, each matching on its own
+  def test_array_filter_mixes_strings_regexps_and_lambdas
+    %w[MIXED MIX_1 LAMBDA].each do |kind|
+      journal = reconcile("2026-04-14,MIXED ROW,-1.01,#{kind}")
+      assert_includes journal, 'Expenses:MixedArray    $ -1.01', "kind #{kind} should match"
+    end
+    assert_includes reconcile('2026-04-14,MIXED ROW,-1.01,OTHER'), 'Expenses:Unknown'
+  end
+
+  # --- filter_matches? directly: the single place a filter is evaluated ---
+
+  def test_filter_matches_string_compares_as_text
+    assert_equal true, filter_matches('FEE', 'FEE').first
+    assert_equal false, filter_matches('FEE', 'FEES').first
+    # a missing column is nil, which compares as "" and equals no string
+    assert_equal false, filter_matches('FEE', nil).first
+  end
+
+  def test_filter_matches_regexp_records_its_match_for_captures
+    matched, captures = filter_matches(/(?<vendor>FPL) DIRECT/, 'FPL DIRECT DEBIT')
+    assert_equal true, matched
+    assert_equal 'FPL', captures[:description][:vendor]
+
+    matched, captures = filter_matches(/NOPE/, 'FPL DIRECT DEBIT')
+    refute matched
+    assert_empty captures
+  end
+
+  def test_filter_matches_array_of_strings_is_any
+    filter = %w[FEE INTEREST]
+    assert_equal true, filter_matches(filter, 'FEE').first
+    assert_equal true, filter_matches(filter, 'INTEREST').first
+    assert_equal false, filter_matches(filter, 'OTHER').first
+  end
+
+  def test_filter_matches_array_mixing_string_regexp_and_lambda
+    filter = ['EXACT', /^FPL/, ->(v) { v.to_s.start_with?('AT&T') }]
+
+    assert_equal true, filter_matches(filter, 'EXACT').first
+    assert_equal true, filter_matches(filter, 'FPL DIRECT DEBIT').first
+    assert_equal true, filter_matches(filter, 'AT&T WIRELESS').first
+    assert_equal false, filter_matches(filter, 'SOMETHING ELSE').first
+  end
+
+  def test_filter_matches_array_records_a_regexp_capture
+    matched, captures = filter_matches(['EXACT', /(?<vendor>[A-Z]+) BILL/], 'FPL BILL')
+    assert_equal true, matched
+    assert_equal 'FPL', captures[:description][:vendor]
+  end
+
+  def test_filter_matches_proc_and_lambda_use_ruby_truthiness
+    assert_equal true, filter_matches(->(v) { v == 'YES' }, 'YES').first
+    assert_equal false, filter_matches(->(v) { v == 'YES' }, 'NO').first
+
+    # Only nil and false are non-matches; 0 is truthy in Ruby
+    assert_equal true, filter_matches(proc { |_v| 0 }, 'anything').first
+    assert_equal false, filter_matches(proc {}, 'anything').first
+  end
+
+  def test_filter_matches_proc_returning_match_data_records_a_capture
+    matched, captures = filter_matches(proc { |v| /(?<ticket>\d+)/.match(v) }, 'PROC #42')
+    assert_equal true, matched
+    assert_equal '42', captures[:description][:ticket]
+  end
+
+  def test_filter_matches_raises_on_an_unimplemented_filter
+    error = assert_raises(RuntimeError) { filter_matches(42, 42) }
+    assert_equal 'Unimplemented filter on description: 42', error.message
+  end
+
   private
+
+  # Calls Base::Reconciler.filter_matches? the way `against` does, returning
+  # [matched?, captures] so a test can read either.
+  def filter_matches(filter, value)
+    captures = {}
+    matched = TestChecking.send(:filter_matches?, filter, value, :description, captures)
+    [matched, captures]
+  end
 
   def reconcile(csv_body)
     Dir.mktmpdir do |dir|

@@ -114,7 +114,7 @@ module RVGP
 
       # Not sure if this one belongs in the rvgp base class...
       def to_posting(row)
-        reconciler = self.class.reconcile_against(row) || {}
+        reconciler = self.class.against(row) || {}
         RVGP::Reconciliation.new(row, self.class.defaults, **reconciler).to_posting unless reconciler[:drop]
       end
 
@@ -211,12 +211,15 @@ module RVGP
           @options
         end
 
-        # TODO: I Think we may want this in an above Reconciler#find...tbd
-        def reconcile_against(row)
+        def against(row)
           return unless @reconciliations
 
-          captures = {}
-          reconciliation = @reconciliations.lazy.map do |reconciliation|
+          @reconciliations.lazy.map do |reconciliation|
+            # Rule-local, so a rule that matches one regex and then fails another
+            # of its matchers leaves no captures behind for the rule that wins.
+            captures = {}
+
+            using_module = nil
             if reconciliation.key? :using
               using_module = reconciliation[:using].new(row,
                                                         defaults: @defaults,
@@ -225,52 +228,51 @@ module RVGP
               using_module = nil unless using_module.matches?
             end
 
-            is_matching = reconciliation[:matchers].map do |attr, filter|
+            is_matching = reconciliation[:matchers].all? do |attr, filter|
               value = if using_module&.values&.key?(attr)
                         using_module.values[attr]
                       else
-                        row(row, attr, @defaults)
+                        RVGP::Reconciliation.row_attribute(row, attr, @defaults)
                       end
 
-              case filter
-              when String, Date, RVGP::Journal::Commodity
-                filter.to_s == value.to_s
-              when Regexp
-                captures[attr] = filter.match(value.to_s)
-              when Array
-                # TODO: Probably we should support regexs here as well as include?
-                filter.include?(value)
-              when Proc
-                # TODO
-              else
-                raise "Unimplemented filter on #{attr}: #{filter.inspect}"
-              end
-            end.all?
+              filter_matches?(filter, value, attr, captures)
+            end
 
             next unless is_matching
 
-            reconciliation.merge(
-              if using_module.respond_to?(:to_action)
-                { action: using_module.to_action(&reconciliation[:action]) }
-              else
-                {}
-              end
-            )
+            ready = reconciliation.merge(captures:)
+            ready[:action] = using_module.to_action(&reconciliation[:action]) if using_module.respond_to?(:to_action)
+            %i[using using_options matchers].each { |attr| ready.delete attr }
+            ready
           end.find(&:itself)
-
-          # TODO: Move this and captures into the above map
-          reconciliation&.tap do |r|
-            r.merge!(captures:)
-            %i[using using_options matchers].each { |attr| r.delete attr }
-          end
         end
 
         private
 
-        # TODO Dry this up with RVGP::Reconciliation::Shorthand::Base
-        def row(row, attr, defaults = {})
-          send_attr = defaults[attr] || attr
-          row.send(send_attr) if row.respond_to? send_attr
+        # Evaluates one rule filter against a row value, returning true or false.
+        # Regexp and Proc filters record their match under the attribute, for
+        # `captures` in the rule block. Arrays match when any element does, so
+        # they can mix plain values, Regexps and Procs.
+        def filter_matches?(filter, value, attr, captures)
+          case filter
+          when String, Date, RVGP::Journal::Commodity
+            filter.to_s == value.to_s
+          when Regexp
+            if (match = filter.match(value.to_s))
+              captures[attr] = match
+              true
+            else
+              false
+            end
+          when Array
+            filter.any? { |element| filter_matches?(element, value, attr, captures) }
+          when Proc
+            result = filter.call(value)
+            captures[attr] = result if result.is_a? MatchData
+            result ? true : false
+          else
+            raise "Unimplemented filter on #{attr}: #{filter.inspect}"
+          end
         end
 
         def to(prepend = nil, append: nil, &)
@@ -293,9 +295,6 @@ module RVGP
 
         def method_missing(sym, *, **opts, &block)
           return super unless MATCH_USING_NAME.match sym
-
-          # TODO : Consider making the first argument default to description, and then changing up our
-          # reconcilers to match...
 
           using_name = Regexp.last_match.named_captures['using']
           type = Regexp.last_match.named_captures['type']
