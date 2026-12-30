@@ -108,6 +108,10 @@ module RVGP
       end
 
       def postings
+        # Shorthand rule_state is attached to the class's rule list; clear it so every
+        # build starts from the same place.
+        self.class.reconciliations&.each { |reconciliation| reconciliation.delete :rule_state }
+
         RVGP::Utilities::CsvObject.from_file(input_file, **input_options)
                                   .map { |row| to_posting(row) }.compact.flatten
       end
@@ -223,6 +227,7 @@ module RVGP
             if reconciliation.key? :using
               using_module = reconciliation[:using].new(row,
                                                         defaults: @defaults,
+                                                        rule_state: (reconciliation[:rule_state] ||= {}),
                                                         **reconciliation[:using_options])
               # Kinda goofy, but it works
               using_module = nil unless using_module.matches?
@@ -242,7 +247,7 @@ module RVGP
 
             ready = reconciliation.merge(captures:)
             ready[:action] = using_module.to_action(&reconciliation[:action]) if using_module.respond_to?(:to_action)
-            %i[using using_options matchers].each { |attr| ready.delete attr }
+            %i[using using_options rule_state matchers].each { |attr| ready.delete attr }
             ready
           end.find(&:itself)
         end

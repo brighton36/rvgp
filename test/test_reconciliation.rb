@@ -40,6 +40,28 @@ module RVGP
           end
         end
       end
+
+      # `rule_state` survives across the rows of one rule; `posting` registers
+      # additional transactions after the rule's own.
+      class Counter < ShorthandBase
+        def self.accept_options
+          %i[label]
+        end
+
+        def values
+          @values ||= {}
+        end
+
+        def to_action(&)
+          using = self
+          lambda do |_|
+            count = using.rule_state[:count] = using.rule_state.fetch(:count, 0) + 1
+            instance_eval(&) if block_given?
+            posting(description: format('%s #%d', using.options[:label], count),
+                    from: from, to: 'Extras:Counter', amount: amount)
+          end
+        end
+      end
     end
   end
 end
@@ -120,6 +142,14 @@ class TestChecking < RVGP::Base::Reconciler
 
   # One array, three kinds of element: a plain value, a Regexp and a lambda
   match(kind: ['MIXED', /^MIX_/, ->(v) { v.to_s == 'LAMBDA' }]) { to 'Expenses:MixedArray' }
+
+  match_counter(description: /COUNT/, label: 'Row') { to 'Expenses:Count' }
+
+  to 'Tagged:' do
+    tag property: 'Counted' do
+      match_counter(description: /TAGMARK/, label: 'Tagged') { to 'Expenses:TagCount' }
+    end
+  end
 
   drop(description: /TRANSFER TO SAVINGS/)
 end
@@ -260,6 +290,36 @@ class TestReconciliation < Minitest::Test
     JOURNAL
   end
 
+  def test_shorthand_state_carries_across_rows_and_resets_between_builds
+    csv = "2026-04-15,COUNT ONE,-5.00,NOP\n2026-04-15,COUNT TWO,-6.00,NOP\n"
+
+    expected = <<~JOURNAL
+      ;;; Test Checking --- Description -*- mode: ledger; -*-
+      ; vim: syntax=ledger
+
+      2026-04-15 COUNT ONE
+        Expenses:Count    $ -5.00
+        Assets:Checking
+
+      2026-04-15 Row #1
+        Extras:Counter    $ -5.00
+        Assets:Checking
+
+      2026-04-15 COUNT TWO
+        Expenses:Count    $ -6.00
+        Assets:Checking
+
+      2026-04-15 Row #2
+        Extras:Counter    $ -6.00
+        Assets:Checking
+
+    JOURNAL
+
+    assert_equal expected, reconcile(csv)
+    # A second build starts the counter over, not at #3
+    assert_equal expected, reconcile(csv)
+  end
+
   def test_class_level_tag_block_applies_to_its_rules
     assert_equal <<~JOURNAL, reconcile('2026-04-07,DENTIST OFFICE,-250.00,CHECK')
       ;;; Test Checking --- Description -*- mode: ledger; -*-
@@ -268,6 +328,26 @@ class TestReconciliation < Minitest::Test
       2026-04-07 DENTIST OFFICE
         Personal:Health    $ -250.00
         ; intention: Test
+        Assets:Checking
+
+    JOURNAL
+  end
+
+  # Extra postings registered by a shorthand (via #posting) inherit the rule's
+  # enclosing `to` and `tag` blocks, like the rule's own posting does.
+  def test_extra_postings_inherit_enclosing_to_and_tag_blocks
+    assert_equal <<~JOURNAL, reconcile('2026-04-16,TAGMARK ROW,-8.00,NOP')
+      ;;; Test Checking --- Description -*- mode: ledger; -*-
+      ; vim: syntax=ledger
+
+      2026-04-16 TAGMARK ROW
+        Tagged:Expenses:TagCount    $ -8.00
+        ; property: Counted
+        Assets:Checking
+
+      2026-04-16 Tagged #1
+        Tagged:Extras:Counter    $ -8.00
+        ; property: Counted
         Assets:Checking
 
     JOURNAL
